@@ -1,0 +1,16 @@
+{
+  "name": "treechat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "clean": "node scripts/clean.mjs",
+    "build:web": "tsc -p tsconfig.web.json && node scripts/copy-static.mjs",
+    "build": "npm run build:web",
+    "dev": "npm run build:web && node dev-server.mjs",
+    "test": "npm run build:web && node --test"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}
+
