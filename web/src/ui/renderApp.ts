@@ -149,36 +149,92 @@ const GRAPH = {
   // to render in two visual densities:
   // - expanded: the current working line (root -> working head) is large and readable
   // - compact: other branches are small, but still clickable
-  cellW: 560,
-  nodeWCompact: 120,
-  nodeWExpanded: 560,
-  nodeWEdit: 560,
+  cellW: 460,
+  nodeWCompact: 220,
+  nodeWExpanded: 460,
+  nodeWEdit: 460,
 
   nodeHCompact: 56,
-  nodeHExpanded: 240,
-  nodeHSelected: 420,
-  nodeHEdit: 520,
-  gapX: 34,
-  gapY: 34,
-  pad: 22,
+  nodeHExpanded: 200,
+  nodeHSelected: 360,
+  nodeHEdit: 440,
+  gapX: 22,
+  gapY: 22,
+  pad: 16,
 } as const;
+
+function clampNum(n: number, min: number, max: number): number {
+  if (Number.isNaN(n)) return min;
+  if (n < min) return min;
+  if (n > max) return max;
+  return n;
+}
+
+function estimateWrappedLines(
+  text: string,
+  { charsPerLine, maxLines }: { charsPerLine: number; maxLines: number }
+): number {
+  const clean = String(text || "").trim();
+  if (!clean) return 1;
+  const parts = clean.split(/\r?\n+/);
+  let lines = 0;
+  for (const p of parts) {
+    const len = p.trim().length;
+    lines += Math.max(1, Math.ceil(len / Math.max(10, charsPerLine)));
+    if (lines >= maxLines) return maxLines;
+  }
+  return Math.min(maxLines, lines);
+}
 
 function layoutGraph(
   nodeIndex: Record<Id, ThreadIndexEntry>,
   rootIds: Id[],
-  { heightForNode }: { heightForNode?: (id: Id) => number } = {}
+  { heightForNode, spinePath }: { heightForNode?: (id: Id) => number; spinePath?: Id[] } = {}
 ): GraphLayout {
   const childrenByParent = buildChildrenByParent(nodeIndex);
   const out = new Map<Id, { leafX: number; depth: number }>();
   let nextLeaf = 0;
 
-  function computeLeafX(nodeId: Id, depth: number, stack: Set<Id>): number {
+  const spine = (spinePath || []).filter(Boolean);
+  const spineSet = new Set<Id>(spine);
+  const spineChild = new Map<Id, Id>();
+  for (let i = 0; i < spine.length - 1; i += 1) {
+    const a = spine[i];
+    const b = spine[i + 1];
+    if (a && b) spineChild.set(a, b);
+  }
+
+  let nextLeft = -1;
+  let nextRight = 1;
+  function allocLeafX(side: -1 | 0 | 1): number {
+    // When there's no spine, keep the original "left-to-right" leaf indexing
+    // so the tree layout stays stable and width math remains correct.
+    if (!spine.length) {
+      const x = nextLeaf;
+      nextLeaf += 1;
+      return x;
+    }
+    if (side < 0) {
+      const x = nextLeft;
+      nextLeft -= 1;
+      return x;
+    }
+    if (side > 0) {
+      const x = nextRight;
+      nextRight += 1;
+      return x;
+    }
+    const x = nextLeaf;
+    nextLeaf += 1;
+    return x;
+  }
+
+  function computeLeafX(nodeId: Id, depth: number, stack: Set<Id>, side: -1 | 0 | 1): number {
     const existing = out.get(nodeId);
     if (existing) return existing.leafX;
     if (stack.has(nodeId)) {
       // Cycle guard: place as a leaf.
-      const leafX = nextLeaf;
-      nextLeaf += 1;
+      const leafX = spineSet.has(nodeId) ? 0 : allocLeafX(side);
       out.set(nodeId, { leafX, depth });
       return leafX;
     }
@@ -186,15 +242,32 @@ function layoutGraph(
     stack.add(nodeId);
     const kids = childrenByParent.get(nodeId) || [];
     if (!kids.length) {
-      const leafX = nextLeaf;
-      nextLeaf += 1;
+      const leafX = spineSet.has(nodeId) ? 0 : allocLeafX(side);
+      out.set(nodeId, { leafX, depth });
+      stack.delete(nodeId);
+      return leafX;
+    }
+
+    if (spine.length && spineSet.has(nodeId)) {
+      const spineKid = spineChild.get(nodeId) || null;
+      const sideKids = kids.filter((k) => k && k !== spineKid);
+      // Keep the mainline (spine) in the center; place all side branches to the right.
+      // Ordering matters for edge readability: allocate deeper spine branches first (closer to the spine),
+      // then higher-level branches later (further to the right) to reduce line crossings.
+      if (spineKid) computeLeafX(spineKid, depth + 1, stack, 0);
+      for (const kid of sideKids) {
+        if (!kid) continue;
+        computeLeafX(kid, depth + 1, stack, 1);
+      }
+
+      const leafX = 0;
       out.set(nodeId, { leafX, depth });
       stack.delete(nodeId);
       return leafX;
     }
 
     const childXs: number[] = [];
-    for (const k of kids) childXs.push(computeLeafX(k, depth + 1, stack));
+    for (const k of kids) childXs.push(computeLeafX(k, depth + 1, stack, side));
     const leafX = childXs.reduce((a, b) => a + b, 0) / childXs.length;
     out.set(nodeId, { leafX, depth });
     stack.delete(nodeId);
@@ -202,12 +275,12 @@ function layoutGraph(
   }
 
   const roots = (rootIds || []).filter(Boolean);
-  for (const r of roots) computeLeafX(r, 0, new Set<Id>());
+  for (const r of roots) computeLeafX(r, 0, new Set<Id>(), spineSet.has(r) ? 0 : 1);
 
   // Include orphan nodes (corrupt indexes) so the user can still see and repair them.
   for (const id of Object.keys(nodeIndex || {}) as Id[]) {
     if (out.has(id)) continue;
-    computeLeafX(id, 0, new Set<Id>());
+    computeLeafX(id, 0, new Set<Id>(), 1);
   }
 
   const heightOf = heightForNode || (() => GRAPH.nodeHCompact);
@@ -215,9 +288,13 @@ function layoutGraph(
   // Row heights: max node height for each depth row, so the canvas never overlaps nodes.
   const rowHeights: number[] = [];
   let maxDepth = 0;
+  let minLeafX = 0;
+  let maxLeafX = 0;
   for (const [id, p] of out.entries()) {
     const d = p.depth;
     maxDepth = Math.max(maxDepth, d);
+    minLeafX = Math.min(minLeafX, p.leafX);
+    maxLeafX = Math.max(maxLeafX, p.leafX);
     const h = Math.max(1, Number(heightOf(id)) || GRAPH.nodeHCompact);
     rowHeights[d] = Math.max(rowHeights[d] || 0, h);
   }
@@ -233,17 +310,20 @@ function layoutGraph(
   }
 
   const pos: Record<Id, { x: number; y: number; depth: number; leafX: number }> = {};
-  let maxX = 0;
+  const stepX = GRAPH.cellW + GRAPH.gapX;
+  // Anchor layout so existing nodes don't shift when new branches appear.
+  // (We center the mainline visually via a scroll-gutter, not by changing coordinates.)
+  const shift = Math.max(0, -minLeafX);
   for (const [id, p] of out.entries()) {
-    const x = GRAPH.pad + p.leafX * (GRAPH.cellW + GRAPH.gapX);
+    const x = GRAPH.pad + (p.leafX + shift) * stepX;
     const y = yByDepth[p.depth] ?? GRAPH.pad;
     pos[id] = { x, y, depth: p.depth, leafX: p.leafX };
-    maxX = Math.max(maxX, x);
   }
 
   const height =
     (yByDepth[maxDepth] ?? GRAPH.pad) + (rowHeights[maxDepth] ?? GRAPH.nodeHCompact) + GRAPH.pad;
-  return { pos, width: maxX + GRAPH.cellW + GRAPH.pad, height };
+  const width = 2 * GRAPH.pad + (maxLeafX - minLeafX) * stepX + GRAPH.cellW;
+  return { pos, width, height };
 }
 
 function graphView(state: AppState): HTMLElement {
@@ -266,9 +346,9 @@ function graphView(state: AppState): HTMLElement {
     ...rootsFromIndex.filter((id) => id !== t.rootNodeId),
   ];
 
-  // Active path expansion:
-  // - By default, expand the whole "working line" so the user can stay focused.
-  // - When clicking into another branch, expand that branch plus all its ancestors.
+  // Working line:
+  // - The mainline stays expanded and visually centered.
+  // - The currently focused path is highlighted, but doesn't re-layout the whole canvas.
   const focusId = state.focusNodeId || t.mainHeadId;
 
   function latestAssistantChildId(userNodeId: Id): Id | null {
@@ -295,8 +375,11 @@ function graphView(state: AppState): HTMLElement {
     return focusId;
   })();
 
+  const mainline = pathToRoot(idx, t.mainHeadId);
+  const mainlineSet = new Set(mainline);
+
   const workingPath = workingHeadId ? pathToRoot(idx, workingHeadId) : [];
-  const expandedSet = new Set<Id>(workingPath);
+  const expandedSet = new Set<Id>(mainline);
   const activeEdges = new Set<string>();
   for (let i = 1; i < workingPath.length; i += 1) {
     const a = workingPath[i - 1];
@@ -312,9 +395,36 @@ function graphView(state: AppState): HTMLElement {
     const isDraft = m.role === "user" && m.kind === "message" && m.state === "draft";
     const isEditing = m.role === "user" && m.kind === "message" && m.state !== "draft" && state.ui.editingNodeId === id;
     if (isRoot && !isSelected) return GRAPH.nodeHCompact;
-    if (isSelected && (isDraft || isEditing)) return GRAPH.nodeHEdit;
-    if (isSelected) return GRAPH.nodeHSelected;
-    if (expandedSet.has(id)) return GRAPH.nodeHExpanded;
+
+    const node = state.nodeCache?.[id] || null;
+    const attCount = node?.attachments?.length || 0;
+
+    if (isSelected && (isDraft || isEditing)) {
+      // Editor-focused: keep enough room for textarea + buttons, but don't waste space for short drafts.
+      const base = 280;
+      const extraAtt = Math.min(2, attCount) * 54;
+      return clampNum(base + extraAtt, 260, GRAPH.nodeHEdit);
+    }
+
+    if (isSelected) {
+      // Content-focused: scale with the first ~N lines to reduce empty space for short nodes.
+      const plain = node?.content?.text ? previewFromMarkdown(node.content.text, 1400) : m.preview || "";
+      const lines = estimateWrappedLines(plain, { charsPerLine: 52, maxLines: 18 });
+      const base = 170;
+      const lineH = 20;
+      const extraAtt = Math.min(2, attCount) * 54;
+      return clampNum(base + lines * lineH + extraAtt, 200, GRAPH.nodeHSelected);
+    }
+
+    if (expandedSet.has(id)) {
+      // Keep layout stable: rely on the on-disk preview instead of async-loaded full text.
+      const plain = m.preview || "";
+      const lines = estimateWrappedLines(plain, { charsPerLine: 54, maxLines: 7 });
+      const base = 74;
+      const lineH = 18;
+      return clampNum(base + lines * lineH, 110, GRAPH.nodeHExpanded);
+    }
+
     return GRAPH.nodeHCompact;
   };
 
@@ -332,10 +442,11 @@ function graphView(state: AppState): HTMLElement {
     return GRAPH.nodeWCompact;
   };
 
-  const layout = layoutGraph(idx, roots, { heightForNode });
+  // Use the *mainline* as the stable spine for layout so focusing a side branch doesn't
+  // reshuffle the whole canvas (it was making the "main node" jump left/right).
+  const spinePathForLayout = mainline.length && mainline[0] === t.rootNodeId ? mainline : [t.rootNodeId];
+  const layout = layoutGraph(idx, roots, { heightForNode, spinePath: spinePathForLayout });
 
-  const mainline = pathToRoot(idx, t.mainHeadId);
-  const mainlineSet = new Set(mainline);
   const mainlineEdges = new Set<string>();
   for (let i = 1; i < mainline.length; i += 1) {
     const a = mainline[i - 1];
@@ -475,8 +586,9 @@ function graphView(state: AppState): HTMLElement {
               class: "nodeIconBtn nodeDelete",
               dataset: { action: "delete-node", node: id },
               title: "删除节点（删除子树，不可撤销）",
+              "aria-label": "删除节点",
             },
-            "删"
+            "×"
           )
         : null,
       meta?.createdAt ? el("span", { class: "graphTime" }, formatIso(meta.createdAt)) : null
@@ -532,19 +644,6 @@ function graphView(state: AppState): HTMLElement {
 
             const actions = (() => {
               if (isDraft) {
-                const deleteDraftBtn = !isRoot
-                  ? el(
-                      "button",
-                      {
-                        dataset: { action: "delete-node", node: id },
-                        class: "danger",
-                        disabled: state.busy.sending ? "disabled" : null,
-                        title: "删除该草稿节点（不可撤销）",
-                      },
-                      "删除"
-                    )
-                  : null;
-
                 return el(
                   "div",
                   { class: "split", dataset: { dropzone: "node", node: id } },
@@ -587,8 +686,6 @@ function graphView(state: AppState): HTMLElement {
                       },
                       state.busy.sending ? "发送中…" : "发送"
                     ),
-                    el("span", { class: "spacer" }),
-                    deleteDraftBtn
                   ),
                   sendBlockedReason ? el("div", { class: "hint" }, `提示：${sendBlockedReason}`) : null,
                   attachments ? el("div", { class: "item", style: { cursor: "default" } }, attachments) : null
@@ -678,20 +775,6 @@ function graphView(state: AppState): HTMLElement {
                     )
                   : null;
 
-              const deleteBtn =
-                !isRoot
-                  ? el(
-                      "button",
-                      {
-                        dataset: { action: "delete-node", node: id },
-                        class: "danger",
-                        disabled: state.busy.sending ? "disabled" : null,
-                        title: "删除该节点及其所有子节点（不可撤销）",
-                      },
-                      "删除"
-                    )
-                  : null;
-
               return el(
                 "div",
                 { class: "split" },
@@ -707,9 +790,7 @@ function graphView(state: AppState): HTMLElement {
                   ),
                   isEditing ? null : createDraftBtn,
                   isEditing ? null : editBtn,
-                  retryBtn,
-                  el("span", { class: "spacer" }),
-                  deleteBtn
+                  retryBtn
                 )
               );
             })();
@@ -751,11 +832,20 @@ function graphView(state: AppState): HTMLElement {
 
   const inner = el(
     "div",
-    { class: "graphInner", style: { width: `${layout.width}px`, height: `${layout.height}px` } },
+    { class: "graphInner", style: { width: `${layout.width}px`, height: `${layout.height}px`, margin: "0" } },
     svg,
     nodesLayer
   );
-  const stage = el("div", { class: "graphStage" }, inner);
+  const stage = el("div", {
+    class: "graphStage",
+    style: {
+      // Keep the mainline (spine) visually centered at scrollLeft=0, while keeping node coordinates stable.
+      paddingLeft: `clamp(0px, calc(50% - ${GRAPH.pad + GRAPH.cellW / 2}px), 9999px)`,
+      paddingRight: "60px",
+      alignItems: "flex-start",
+      justifyContent: "flex-start",
+    },
+  }, inner);
   const viewport = el("div", { class: "graphViewport" }, stage);
   const multiToggle = el(
     "button",

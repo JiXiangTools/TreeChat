@@ -12,6 +12,7 @@ const controller = createController(store);
 let lastSettingsProvider = store.getState().settings.provider;
 let lastSettingsApiKey = store.getState().settings.apiKeys?.[lastSettingsProvider] || "";
 let lastSettingsModel = store.getState().settings.modelByProvider?.[lastSettingsProvider] || "";
+let lastRenderThreadId = store.getState().currentThreadId || "";
 let lastFocusNodeId = store.getState().focusNodeId || "";
 let lastEditorNodeId = "";
 
@@ -61,7 +62,9 @@ function snapshotFormState(): {
 
   const graph = root.querySelector<HTMLElement>(".graphViewport");
   const side = root.querySelector<HTMLElement>(".panel.side .panelBody");
-  if (graph || side) {
+  const currentThreadId = store.getState().currentThreadId || "";
+  const sameThread = currentThreadId === lastRenderThreadId;
+  if ((graph || side) && sameThread) {
     snap.scroll = {
       ...(graph ? { graph: { left: graph.scrollLeft, top: graph.scrollTop } } : {}),
       ...(side ? { side: { top: side.scrollTop } } : {}),
@@ -178,6 +181,9 @@ function render(): void {
     lastEditorNodeId = editorNodeId;
   }
   if (!editorNodeId) lastEditorNodeId = "";
+
+  // Track which thread the DOM currently represents (used to avoid restoring scroll across thread switches).
+  lastRenderThreadId = store.getState().currentThreadId || "";
 }
 
 store.subscribe(render);
